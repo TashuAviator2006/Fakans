@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="si">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Aviator Companion (Starter)</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans",Arial;max-width:980px;margin:20px auto;padding:16px;color:#111}
+    h1{font-size:1.4rem;margin-bottom:6px}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .card{border:1px solid #ddd;padding:12px;border-radius:8px;background:#fff}
+    label{display:block;font-weight:600;margin-top:8px}
+    input,textarea,select,button{width:100%;padding:8px;margin-top:6px;border-radius:6px;border:1px solid #ccc}
+    table{width:100%;border-collapse:collapse;margin-top:8px}
+    th,td{padding:6px;border-bottom:1px solid #eee;text-align:left;font-size:0.9rem}
+    .risk{font-weight:700;font-size:1.2rem}
+    .low{color:green}.med{color:orange}.high{color:red}
+    .small{font-size:0.85rem;color:#555}
+    .row{display:flex;gap:8px}
+    .row > *{flex:1}
+    .actions{display:flex;gap:8px;margin-top:8px}
+    .note{background:#fffbe6;padding:8px;border-radius:6px;border:1px solid #ffe58f;margin-top:10px}
+  </style>
+</head>
+<body>
+  <h1>Aviator Companion — Starter (HTML)</h1>
+  <p class="small">මෙය **advisory** tool එකකි. Outcomes පුරෝකථනය නොකරයි. Responsible‑use notice: bet responsibly.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. SHA‑512 Verify</h2>
+      <label>Published hash (hex)</label>
+      <input id="publishedHash" placeholder="e.g. a3f4... (hex)" />
+      <label>Revealed seed / server value</label>
+      <input id="revealedSeed" placeholder="server seed string" />
+      <div class="actions">
+        <button id="verifyBtn">Verify Hash</button>
+        <button id="hexToDecBtn">Hex → Decimal</button>
+      </div>
+      <p id="verifyResult" class="small"></p>
+      <p id="decResult" class="small"></p>
+    </div>
+
+    <div class="card">
+      <h2>2. Live session & risk (advisory)</h2>
+      <div class="row">
+        <div>
+          <label>Current time</label>
+          <input id="currentTime" readonly />
+        </div>
+        <div>
+          <label>Risk score</label>
+          <div id="riskScore" class="risk low">0</div>
+        </div>
+      </div>
+      <div id="riskFactors" class="small"></div>
+      <div class="note">
+        **Note:** Risk score is a simple heuristic using recent net loss, bet frequency and volatility. Not a prediction.
+      </div>
+    </div>
+
+    <div class="card" style="grid-column:1/3">
+      <h2>3. Bet logger (local)</h2>
+      <div class="row">
+        <div>
+          <label>Timestamp</label>
+          <input id="betTime" type="datetime-local" />
+        </div>
+        <div>
+          <label>Bet amount</label>
+          <input id="betAmount" type="number" step="0.01" value="1" />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>Cashout multiplier (if cashed out)</label>
+          <input id="cashoutMult" type="number" step="0.01" placeholder="e.g. 2.5 or leave blank if lost" />
+        </div>
+        <div>
+          <label>Round ID</label>
+          <input id="roundId" placeholder="optional round id" />
+        </div>
+      </div>
+      <div class="actions">
+        <button id="addBet">Add Bet</button>
+        <button id="exportCsv">Export CSV</button>
+        <button id="clearAll">Clear All</button>
+      </div>
+
+      <table id="betsTable">
+        <thead><tr><th>Time</th><th>Bet</th><th>Cashout</th><th>Profit</th><th>Round</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+  // ---------- Utilities ----------
+  function $(id){return document.getElementById(id)}
+  function formatDateLocal(dt){ return new Date(dt).toLocaleString(); }
+
+  // ---------- SHA-512 using Web Crypto ----------
+  async function sha512Hex(str){
+    const enc = new TextEncoder();
+    const data = enc.encode(str);
+    const hash = await crypto.subtle.digest('SHA-512', data);
+    const arr = Array.from(new Uint8Array(hash));
+    return arr.map(b => b.toString(16).padStart(2,'0')).join('');
+  }
+
+  function hexToDecimalString(hex){
+    // BigInt conversion
+    try {
+      return BigInt('0x' + hex).toString(10);
+    } catch(e){
+      return 'Invalid hex';
+    }
+  }
+
+  // ---------- Local storage for bets ----------
+  const STORAGE_KEY = 'aviator_companion_bets_v1';
+  function loadBets(){ try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch(e){ return []; } }
+  function saveBets(bets){ localStorage.setItem(STORAGE_KEY, JSON.stringify(bets)); }
+
+  // ---------- Risk heuristic (advisory only) ----------
+  // Simple heuristic: compute features over last N minutes: net_loss, bet_count, volatility (std of profits)
+  function computeRiskScore(bets){
+    const now = Date.now();
+    const windowMs = 15 * 60 * 1000; // last 15 minutes
+    const recent = bets.filter(b => (now - new Date(b.time).getTime()) <= windowMs);
+    if(recent.length === 0) return {score:0,factors:[]};
+
+    const profits = recent.map(b => b.profit);
+    const net = profits.reduce((s,x)=>s+x,0);
+    const avg = net / recent.length;
+    const variance = profits.reduce((s,x)=>s + Math.pow(x - avg,2),0) / recent.length;
+    const volatility = Math.sqrt(variance);
+
+    // heuristic scaling
+    let score = 0;
+    // net loss increases score
+    if(net < 0) score += Math.min(50, Math.abs(net) * 2); // scale
+    // high bet frequency increases score
+    score += Math.min(30, recent.length * 2);
+    // volatility increases score
+    score += Math.min(30, volatility * 5);
+
+    score = Math.round(Math.min(100, score));
+    const factors = [
+      `Net (15m): ${net.toFixed(2)}`,
+      `Bets (15m): ${recent.length}`,
+      `Volatility: ${volatility.toFixed(2)}`
+    ];
+    return {score,factors};
+  }
+
+  // ---------- UI actions ----------
+  async function onVerify(){
+    const pub = $('publishedHash').value.trim();
+    const seed = $('revealedSeed').value;
+    if(!pub || !seed){ $('verifyResult').textContent = 'Published hash and revealed seed required.'; return; }
+    const computed = await sha512Hex(seed);
+    if(computed === pub.toLowerCase()){
+      $('verifyResult').textContent = 'Hash matches — reveal is authentic.';
+    } else {
+      $('verifyResult').textContent = 'Hash mismatch — reveal may be incorrect.';
+    }
+    $('decResult').textContent = '';
+  }
+
+  async function onHexToDec(){
+    const pub = $('publishedHash').value.trim();
+    if(!pub){ $('decResult').textContent = 'Enter hex hash first.'; return; }
+    try {
+      const dec = hexToDecimalString(pub.replace(/^0x/,''));
+      $('decResult').textContent = 'Decimal: ' + dec;
+    } catch(e){
+      $('decResult').textContent = 'Conversion failed.';
+    }
+  }
+
+  function renderBets(){
+    const tbody = document.querySelector('#betsTable tbody');
+    tbody.innerHTML = '';
+    const bets = loadBets();
+    bets.sort((a,b)=> new Date(b.time) - new Date(a.time));
+    for(const b of bets){
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${formatDateLocal(b.time)}</td>
+                      <td>${b.bet.toFixed(2)}</td>
+                      <td>${b.cashout !== null ? b.cashout.toFixed(2) : '-'}</td>
+                      <td>${b.profit.toFixed(2)}</td>
+                      <td>${b.round || '-'}</td>
+                      <td><button data-id="${b.id}">Del</button></td>`;
+      tbody.appendChild(tr);
+    }
+    // attach delete handlers
+    tbody.querySelectorAll('button').forEach(btn=>{
+      btn.addEventListener('click', e=>{
+        const id = e.target.dataset.id;
+        const arr = loadBets().filter(x=>x.id !== id);
+        saveBets(arr); renderBets(); updateRiskUI();
+      });
+    });
+  }
+
+  function addBet(){
+    const timeVal = $('betTime').value;
+    const bet = parseFloat($('betAmount').value) || 0;
+    const cashoutRaw = $('cashoutMult').value.trim();
+    const cashout = cashoutRaw === '' ? null : parseFloat(cashoutRaw);
+    const round = $('roundId').value.trim() || null;
+    const time = timeVal ? new Date(timeVal).toISOString() : new Date().toISOString();
+    // profit calculation: if cashed out -> (cashout * bet) - bet ; if lost -> -bet
+    const profit = cashout !== null ? (cashout * bet - bet) : -bet;
+    const bets = loadBets();
+    bets.push({id:crypto.randomUUID(), time, bet, cashout, profit, round});
+    saveBets(bets);
+    renderBets(); updateRiskUI();
+  }
+
+  function exportCsv(){
+    const bets = loadBets();
+    if(bets.length === 0){ alert('No bets to export'); return; }
+    const header = ['time,bet,cashout,profit,round'];
+    const rows = bets.map(b => `${b.time},${b.bet},${b.cashout===null?'':b.cashout},${b.profit},${b.round||''}`);
+    const csv = header.concat(rows).join('\n');
+    const blob = new Blob([csv], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'aviator_bets.csv'; document.body.appendChild(a); a.click();
+    a.remove(); URL.revokeObjectURL(url);
+  }
+
+  function clearAll(){
+    if(!confirm('Clear all local bets?')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    renderBets(); updateRiskUI();
+  }
+
+  function updateRiskUI(){
+    $('currentTime').value = new Date().toLocaleString();
+    const bets = loadBets();
+    const {score,factors} = computeRiskScore(bets);
+    const el = $('riskScore');
+    el.textContent = score;
+    el.className = 'risk ' + (score < 40 ? 'low' : score < 70 ? 'med' : 'high');
+    $('riskFactors').textContent = 'Top factors: ' + factors.join(' | ');
+  }
+
+  // ---------- init ----------
+  document.addEventListener('DOMContentLoaded', ()=>{
+    $('verifyBtn').addEventListener('click', onVerify);
+    $('hexToDecBtn').addEventListener('click', onHexToDec);
+    $('addBet').addEventListener('click', addBet);
+    $('exportCsv').addEventListener('click', exportCsv);
+    $('clearAll').addEventListener('click', clearAll);
+
+    // set default time input to now
+    const nowLocal = new Date();
+    const tzOffset = nowLocal.getTimezoneOffset() * 60000;
+    const localISO = new Date(nowLocal - tzOffset).toISOString().slice(0,16);
+    $('betTime').value = localISO;
+
+    renderBets();
+    updateRiskUI();
+    // update time every 10s
+    setInterval(updateRiskUI, 10000);
+  });
+  </script>
+</body>
+</html>
